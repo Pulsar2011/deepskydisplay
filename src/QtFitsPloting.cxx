@@ -142,19 +142,14 @@ void QtFITSviewer::QtDisplayInWCS(QCPAxisRect* qPlot, const std::shared_ptr<cons
 
 void QtFITSviewer::QtDisplayLayer(QCustomPlot* qPlot, const  std::shared_ptr<const FITScube>& img  , const size_t& _iLayer, std::string OPTION)
 {
-    size_t iLayer = _iLayer;
+    const size_t iLayer = _iLayer;
     if(img->GetDimension() <= 2)
-        QtDisplay(qPlot, img, OPTION);
-    
-    if(iLayer > img->Size(2))
-    {
-        iLayer=img->GetDimension();
-        throw FITSwarning("FITSimg","QtDisplayLayer","Image only contains "+std::to_string(img->GetDimension())+" layers.\nThe last layer will be displayed");
-    }
+        return QtDisplay(qPlot, img, OPTION);
 
-    if(iLayer < 1)
-        throw FITSwarning("FITSimg","QtDisplayLayer","Layer should be comprised between 1 to "+std::to_string(img->Size(3))+".\nThe first layer will be displayed");
-    
+    // Layers are along axis 3 (axis 2 is ny).
+    if(iLayer < 1 || iLayer > img->Size(3))
+        throw FITSwarning("FITSimg","QtDisplayLayer","Layer "+std::to_string(iLayer)+" out of range: should be comprised between 1 and "+std::to_string(img->Size(3))+".");
+
     size_t nx = img->Size(1);
     size_t ny = img->Size(2);
     
@@ -166,18 +161,13 @@ void QtFITSviewer::QtDisplayLayer(QCustomPlot* qPlot, const  std::shared_ptr<con
 
 void QtFITSviewer::QtDisplayLayer(QCPAxisRect* qPlot, const std::shared_ptr<const FITScube>& img, const size_t& _iLayer, std::string OPTION)
 {
-    size_t iLayer = _iLayer;
+    const size_t iLayer = _iLayer;
     if(img->GetDimension() <= 2)
-        QtDisplay(qPlot, img, OPTION);
+        return QtDisplay(qPlot, img, OPTION);
 
-    if(iLayer > img->Size(2))
-    {
-        iLayer = img->GetDimension();
-        throw FITSwarning("FITSimg","QtDisplayLayer","Image only contains "+std::to_string(img->GetDimension())+" layers.\nThe last layer will be displayed");
-    }
-
-    if(iLayer < 1)
-        throw FITSwarning("FITSimg","QtDisplayLayer","Layer should be comprised between 1 to "+std::to_string(img->Size(3))+".\nThe first layer will be displayed");
+    // Layers are along axis 3 (axis 2 is ny).
+    if(iLayer < 1 || iLayer > img->Size(3))
+        throw FITSwarning("FITSimg","QtDisplayLayer","Layer "+std::to_string(iLayer)+" out of range: should be comprised between 1 and "+std::to_string(img->Size(3))+".");
 
     size_t nx = img->Size(1);
     size_t ny = img->Size(2);
