@@ -35,6 +35,11 @@ using namespace DSL;
 
 #include <string>
 #include <vector>
+#include <valarray>
+#include <cmath>
+#include <limits>
+#include <algorithm>
+#include <iostream>
 #include <functional>
 #include <thread>
 #include <mutex>
@@ -622,6 +627,84 @@ protected:
     }
 
     /**
+     * @brief Fill a @c QCPGraph from two element accessors.
+     * @details Common engine of the container-based @c QtCurve overloads. The
+     *          data is read in place through @p xAt / @p yAt, so any source
+     *          (@c std::vector, a @c std::valarray seen through a @c std::slice
+     *          or @c std::gslice, ...) works without an intermediate container:
+     *          the only copy is the @c QVector<double> @c QCPGraph::setData needs.
+     * @param curve Graph to populate.
+     * @param n     Number of points.
+     * @param xAt   Callable @c (size_t i) returning the i-th x value.
+     * @param yAt   Callable @c (size_t i) returning the i-th y value.
+     */
+    template<typename XAt, typename YAt>
+    static void _QtCurveFrom(QCPGraph& curve, size_t n, XAt&& xAt, YAt&& yAt)
+    {
+        QVector<double> xData(static_cast<int>(n)), yData(static_cast<int>(n));
+        for(size_t i = 0; i < n; ++i)
+        {
+            xData[static_cast<int>(i)] = static_cast<double>(xAt(i));
+            yData[static_cast<int>(i)] = static_cast<double>(yAt(i));
+        }
+        curve.setData(xData, yData);
+    }
+
+    /**
+     * @brief Check that a @c std::slice stays inside an array of @p arrSize elements.
+     * @throws FITSexception (BAD_DIMEN) if the last selected index is out of range.
+     */
+    static void _checkSlice(const std::slice& s, size_t arrSize, const char* fn)
+    {
+        if(s.size() > 0 && s.start() + (s.size() - 1) * s.stride() >= arrSize)
+            throw FITSexception(BAD_DIMEN,"QtFITSviewer",fn,"slice out of range: start="+std::to_string(s.start())+" size="+std::to_string(s.size())+" stride="+std::to_string(s.stride())+" array size="+std::to_string(arrSize));
+    }
+
+    /**
+     * @brief Random access to the elements selected by a @c std::gslice.
+     * @details @c operator()(i) gives the flat index of the i-th selected element, in
+     *          @c std::valarray order (last dimension varies fastest), from the digits of
+     *          @p i: nothing is stored per element, so it suits selections of any size.
+     *          The range is checked once, at construction.
+     */
+    struct _GsliceMap
+    {
+        size_t start = 0;
+        std::valarray<size_t> sizes, strides;
+        size_t n = 0;   ///< Number of selected elements.
+
+        /**
+         * @throws FITSexception (BAD_DIMEN) if the selection reaches past @p arrSize elements.
+         */
+        _GsliceMap(const std::gslice& gs, size_t arrSize, const char* fn)
+            : start(gs.start()), sizes(gs.size()), strides(gs.stride())
+        {
+            if(sizes.size() != strides.size())
+                throw FITSexception(BAD_DIMEN,"QtFITSviewer",fn,"gslice sizes and strides differ in length");
+            n = sizes.size() ? 1 : 0;
+            size_t last = start;   // largest flat index selected
+            for(size_t d = 0; d < sizes.size(); ++d)
+            {
+                n *= sizes[d];
+                if(sizes[d]) last += (sizes[d] - 1) * strides[d];
+            }
+            if(n > 0 && last >= arrSize)
+                throw FITSexception(BAD_DIMEN,"QtFITSviewer",fn,"gslice index "+std::to_string(last)+" out of range (array size="+std::to_string(arrSize)+")");
+        }
+
+        size_t operator()(size_t i) const
+        {
+            size_t off = start;
+            for(size_t d = sizes.size(); d-- > 0; )
+            {
+                off += (i % sizes[d]) * strides[d];
+                i   /= sizes[d];
+            }
+            return off;
+        }
+    };
+
+    /**
      * @brief Fill a @c QCPGraph from a complex-valued FITStable column.
      * @details Maps the real part to the x coordinate and the imaginary part
      *          to the y coordinate (Argand-diagram style).
@@ -745,28 +828,119 @@ protected:
     }
 
     // -----------------------------------------------------------------------
-    // Core non-template plotting kernels (implemented in QtFitsPloting.cxx)
+    // Core plotting kernels
     // -----------------------------------------------------------------------
 
     /**
-     * @brief Non-template kernel: bin (x, y[, z]) data into a 2-D density map.
-     * @details All public @c QtDensityPlot overloads collect data into
-     *          @c std::vector<double> and then call this function.
+     * @brief Kernel: bin (x, y[, z]) points read through accessors into a 2-D density map.
+     * @details All @c QtDensityPlot overloads end here. The points are read in place
+     *          twice (axis ranges, then binning) and never stored: memory is the
+     *          @p nBinsX × @p nBinsY bins only, whatever the number of points.
      *          logFlag bits: @c 0x1 = log₁₀(x), @c 0x2 = log₁₀(y),
-     *          @c 0x4 = apply log₁₀ to bin counts.
+     *          @c 0x4 = apply log₁₀ to bin counts. Points with a non-positive value
+     *          on a log axis, or a non-finite coordinate, are skipped with a warning.
      * @param qPlot  Target plot widget.
-     * @param xs     x coordinates (same length as @p ys).
-     * @param ys     y coordinates.
-     * @param zs     Optional per-point weights; empty → each point counts as 1.
+     * @param n      Number of points.
+     * @param xAt    Callable @c (size_t i) returning the i-th x value.
+     * @param yAt    Callable @c (size_t i) returning the i-th y value.
+     * @param zAt    Callable @c (size_t i) returning the i-th weight (@c 1 for a count).
      * @param nBinsX Number of bins along the x axis.
      * @param nBinsY Number of bins along the y axis.
      * @param logFlag Bitmask controlling logarithmic scaling (see details).
      * @return Non-owning @c shared_ptr to the new @c QCPColorMap (owned by Qt).
+     * @throws FITSexception (BAD_ELEM_NUM) if there is no point, or none is left after filtering.
+     * @throws FITSexception (BAD_DIMEN) if @p nBinsX or @p nBinsY is 0.
+     */
+    template<typename XAt, typename YAt, typename ZAt>
+    static std::shared_ptr<QCPColorMap> _QtDensityCore(
+        QCustomPlot* qPlot, size_t n,
+        XAt&& xAt, YAt&& yAt, ZAt&& zAt,
+        size_t nBinsX, size_t nBinsY, uint8_t logFlag)
+    {
+        if(n == 0)
+            throw FITSexception(BAD_ELEM_NUM,"QtFITSviewer","_QtDensityCore","No data points provided.");
+        if(nBinsX == 0 || nBinsY == 0)
+            throw FITSexception(BAD_DIMEN,"QtFITSviewer","_QtDensityCore",
+                "Number of bins must be > 0: nBinsX="+std::to_string(nBinsX)+" nBinsY="+std::to_string(nBinsY));
+
+        const bool xLog = (logFlag & 0x1) != 0;
+        const bool yLog = (logFlag & 0x2) != 0;
+
+        // i-th point on the plotted axes; false if it must be skipped.
+        auto point = [&](size_t i, double& x, double& y) -> bool
+        {
+            x = static_cast<double>(xAt(i));
+            y = static_cast<double>(yAt(i));
+            if(xLog) { if(!(x > 0.0)) return false; x = std::log10(x); }
+            if(yLog) { if(!(y > 0.0)) return false; y = std::log10(y); }
+            return std::isfinite(x) && std::isfinite(y);
+        };
+
+        // --- pass 1: axis ranges ---
+        double xMin =  std::numeric_limits<double>::infinity(), xMax = -xMin;
+        double yMin =  xMin,                                    yMax = -xMin;
+        size_t kept = 0;
+        for(size_t i = 0; i < n; ++i)
+        {
+            double x, y;
+            if(!point(i, x, y)) continue;
+            xMin = std::min(xMin, x); xMax = std::max(xMax, x);
+            yMin = std::min(yMin, y); yMax = std::max(yMax, y);
+            ++kept;
+        }
+        if(kept < n)
+            std::cerr << "[FITSwarning] QtFITSviewer::QtDensityPlot: " << n - kept
+                      << " point(s) skipped (non-positive value on log axis, or non-finite)." << std::endl;
+        if(kept == 0)
+            throw FITSexception(BAD_ELEM_NUM,"QtFITSviewer","_QtDensityCore",
+                "All data points were filtered out (non-positive values on log axis, or non-finite).");
+
+        const double xRange = (xMax > xMin) ? (xMax - xMin) : 1.0;
+        const double yRange = (yMax > yMin) ? (yMax - yMin) : 1.0;
+
+        // --- pass 2: accumulate into the bins, bins[ix*nBinsY + iy] ---
+        std::vector<double> bins(nBinsX * nBinsY, 0.0);
+        for(size_t i = 0; i < n; ++i)
+        {
+            double x, y;
+            if(!point(i, x, y)) continue;
+            int xi = static_cast<int>(((x - xMin) / xRange) * static_cast<double>(nBinsX-1)+0.5);
+            int yi = static_cast<int>(((y - yMin) / yRange) * static_cast<double>(nBinsY-1)+0.5);
+            xi = std::max(0, std::min(xi, static_cast<int>(nBinsX) - 1));
+            yi = std::max(0, std::min(yi, static_cast<int>(nBinsY) - 1));
+            bins[static_cast<size_t>(xi) * nBinsY + static_cast<size_t>(yi)] += static_cast<double>(zAt(i));
+        }
+
+        return _QtDensityMap(qPlot, bins, nBinsX, nBinsY, xMin, xMax, yMin, yMax, logFlag);
+    }
+
+    /**
+     * @brief Kernel overload for points already held in @c double vectors.
+     * @param zs Per-point weights; empty → each point counts as 1.
+     * @throws FITSexception (BAD_DIMEN) if the vector sizes do not match.
      */
     static std::shared_ptr<QCPColorMap> _QtDensityCore(
         QCustomPlot* qPlot,
-        std::vector<double> xs, std::vector<double> ys, std::vector<double> zs,
+        const std::vector<double>& xs, const std::vector<double>& ys, const std::vector<double>& zs,
         size_t nBinsX, size_t nBinsY, uint8_t logFlag);
+
+    /**
+     * @brief Non-template kernel (QtFitsPloting.cxx): turn binned counts into a
+     *        @c QCPColorMap with its colour scale, and redraw.
+     * @param bins   @p nBinsX × @p nBinsY values, @c bins[ix*nBinsY + iy].
+     * @param xMin,xMax,yMin,yMax Data range covered by the bins (on the plotted axes).
+     * @param logFlag Same bitmask as @c _QtDensityCore.
+     * @return Non-owning @c shared_ptr to the new @c QCPColorMap (owned by Qt).
+     */
+    static std::shared_ptr<QCPColorMap> _QtDensityMap(
+        QCustomPlot* qPlot, const std::vector<double>& bins,
+        size_t nBinsX, size_t nBinsY,
+        double xMin, double xMax, double yMin, double yMax,
+        uint8_t logFlag);
+
+    // -----------------------------------------------------------------------
+    // Core non-template plotting kernels (implemented in QtFitsPloting.cxx)
+    // -----------------------------------------------------------------------
 
     /**
      * @brief Non-template kernel: bin 1-D data into a bar histogram.
@@ -1515,9 +1689,9 @@ public:
      * @throws FITSexception (BAD_DIMEN) if @p xData and @p yData differ in size.
      */
     template<typename T, typename U>
-    static std::vector<std::shared_ptr<QCPGraph>> QtCurve(QCustomPlot* qPlot, std::vector<T> xData, std::vector<U> yData)
+    static std::vector<std::shared_ptr<QCPGraph>> QtCurve(QCustomPlot* qPlot, const std::vector<T>& xData, const std::vector<U>& yData)
     {
-        if(!is_allowed_storage_type_v<T> && !is_allowed_storage_type_v<U>)
+        if(!is_allowed_storage_type_v<T> || !is_allowed_storage_type_v<U>)
             throw FITSexception(BAD_DECIM,"QtFITSviewer","QtCurve","Unsupported data type for x or y data. "+std::string(typeid(T).name())+","+std::string(typeid(U).name())+"["+std::to_string(__LINE__)+"]");
 
         if(xData.size() != yData.size())
@@ -1525,13 +1699,9 @@ public:
 
         // QCustomPlot takes ownership of QCPGraph; use a no-op deleter to avoid double-free.
         auto curve = std::shared_ptr<QCPGraph>(new QCPGraph(qPlot->xAxis, qPlot->yAxis), [](QCPGraph*){});
-        QVector<double> x, y;
-        for(size_t i = 0; i < xData.size(); i++)
-        {
-            x.push_back(static_cast<double>(xData[i]));
-            y.push_back(static_cast<double>(yData[i]));
-        }
-        curve->setData(x, y);
+        _QtCurveFrom(*curve, xData.size(),
+                     [&](size_t i){ return xData[i]; },
+                     [&](size_t i){ return yData[i]; });
         return {curve};
     }
 
@@ -1543,19 +1713,134 @@ public:
      * @return Single-element vector containing the new @c QCPGraph.
      */
     template<typename U>
-    static std::vector<std::shared_ptr<QCPGraph>> QtCurve(QCustomPlot* qPlot, std::vector<U> yData)
+    static std::vector<std::shared_ptr<QCPGraph>> QtCurve(QCustomPlot* qPlot, const std::vector<U>& yData)
     {
         static_assert(is_allowed_storage_type_v<U>,
             "QtCurve: unsupported data type for yData");
         // QCustomPlot takes ownership of QCPGraph; use a no-op deleter to avoid double-free.
         auto curve = std::shared_ptr<QCPGraph>(new QCPGraph(qPlot->xAxis, qPlot->yAxis), [](QCPGraph*){});
-        QVector<double> x, y;
-        for(size_t i = 0; i < yData.size(); ++i)
-        {
-            x.push_back(static_cast<double>(i));
-            y.push_back(static_cast<double>(yData[i]));
-        }
-        curve->setData(x, y);
+        _QtCurveFrom(*curve, yData.size(),
+                     [](size_t i){ return i; },
+                     [&](size_t i){ return yData[i]; });
+        return {curve};
+    }
+
+    // ----- std::valarray / std::slice / std::gslice overloads -----
+    //
+    // std::slice_array / std::gslice_array expose no element access or size,
+    // and a std::vector cannot alias foreign memory, so these overloads take
+    // the parent valarray plus the slice descriptor and read the selected
+    // elements in place (no intermediate valarray or vector of data).
+    //   QtCurve(plt, arr, std::slice(start, n, stride));            // instead of arr[slice]
+    //   QtCurve(plt, arr, std::gslice(start, sizes, strides));      // instead of arr[gslice]
+
+    /**
+     * @brief Plot a @c std::valarray as a line curve (y only, x = 0-based index).
+     */
+    template<typename U>
+    static std::vector<std::shared_ptr<QCPGraph>> QtCurve(QCustomPlot* qPlot, const std::valarray<U>& yData)
+    {
+        static_assert(is_allowed_storage_type_v<U>, "QtCurve: unsupported data type for yData");
+        auto curve = std::shared_ptr<QCPGraph>(new QCPGraph(qPlot->xAxis, qPlot->yAxis), [](QCPGraph*){});
+        _QtCurveFrom(*curve, yData.size(),
+                     [](size_t i){ return i; },
+                     [&](size_t i){ return yData[i]; });
+        return {curve};
+    }
+
+    /**
+     * @brief Plot two @c std::valarray as a line curve.
+     * @throws FITSexception (BAD_DIMEN) if sizes differ.
+     */
+    template<typename T, typename U>
+    static std::vector<std::shared_ptr<QCPGraph>> QtCurve(QCustomPlot* qPlot, const std::valarray<T>& xData, const std::valarray<U>& yData)
+    {
+        static_assert(is_allowed_storage_type_v<T> && is_allowed_storage_type_v<U>, "QtCurve: unsupported data type for x or y data");
+        if(xData.size() != yData.size())
+            throw FITSexception(BAD_DIMEN,"QtFITSviewer","QtCurve","x and y data size mismatch. xData.size()="+std::to_string(xData.size())+" yData.size()="+std::to_string(yData.size()));
+        auto curve = std::shared_ptr<QCPGraph>(new QCPGraph(qPlot->xAxis, qPlot->yAxis), [](QCPGraph*){});
+        _QtCurveFrom(*curve, xData.size(),
+                     [&](size_t i){ return xData[i]; },
+                     [&](size_t i){ return yData[i]; });
+        return {curve};
+    }
+
+    /**
+     * @brief Plot the elements of @p yData selected by @p ys (y only, x = 0-based index in the slice).
+     * @details Equivalent to plotting @c yData[ys] without materialising the slice.
+     * @throws FITSexception (BAD_DIMEN) if the slice runs past the end of @p yData.
+     */
+    template<typename U>
+    static std::vector<std::shared_ptr<QCPGraph>> QtCurve(QCustomPlot* qPlot, const std::valarray<U>& yData, const std::slice& ys)
+    {
+        static_assert(is_allowed_storage_type_v<U>, "QtCurve: unsupported data type for yData");
+        _checkSlice(ys, yData.size(), "QtCurve");
+        const size_t y0 = ys.start(), dy = ys.stride();
+        auto curve = std::shared_ptr<QCPGraph>(new QCPGraph(qPlot->xAxis, qPlot->yAxis), [](QCPGraph*){});
+        _QtCurveFrom(*curve, ys.size(),
+                     [](size_t i){ return i; },
+                     [&](size_t i){ return yData[y0 + i*dy]; });
+        return {curve};
+    }
+
+    /**
+     * @brief Plot @c xData[xs] against @c yData[ys] as a line curve, reading in place.
+     * @throws FITSexception (BAD_DIMEN) if the slices differ in size or run out of range.
+     */
+    template<typename T, typename U>
+    static std::vector<std::shared_ptr<QCPGraph>> QtCurve(QCustomPlot* qPlot,
+                                                          const std::valarray<T>& xData, const std::slice& xs,
+                                                          const std::valarray<U>& yData, const std::slice& ys)
+    {
+        static_assert(is_allowed_storage_type_v<T> && is_allowed_storage_type_v<U>, "QtCurve: unsupported data type for x or y data");
+        if(xs.size() != ys.size())
+            throw FITSexception(BAD_DIMEN,"QtFITSviewer","QtCurve","x and y slice size mismatch. xs.size()="+std::to_string(xs.size())+" ys.size()="+std::to_string(ys.size()));
+        _checkSlice(xs, xData.size(), "QtCurve");
+        _checkSlice(ys, yData.size(), "QtCurve");
+        const size_t x0 = xs.start(), dx = xs.stride();
+        const size_t y0 = ys.start(), dy = ys.stride();
+        auto curve = std::shared_ptr<QCPGraph>(new QCPGraph(qPlot->xAxis, qPlot->yAxis), [](QCPGraph*){});
+        _QtCurveFrom(*curve, ys.size(),
+                     [&](size_t i){ return xData[x0 + i*dx]; },
+                     [&](size_t i){ return yData[y0 + i*dy]; });
+        return {curve};
+    }
+
+    /**
+     * @brief Plot the elements of @p yData selected by @p ygs (y only, x = 0-based index in the selection).
+     * @details Equivalent to plotting @c yData[ygs]; data is read in place, no index list is stored.
+     * @throws FITSexception (BAD_DIMEN) if the gslice selects an index past the end of @p yData.
+     */
+    template<typename U>
+    static std::vector<std::shared_ptr<QCPGraph>> QtCurve(QCustomPlot* qPlot, const std::valarray<U>& yData, const std::gslice& ygs)
+    {
+        static_assert(is_allowed_storage_type_v<U>, "QtCurve: unsupported data type for yData");
+        const _GsliceMap yi(ygs, yData.size(), "QtCurve");
+        auto curve = std::shared_ptr<QCPGraph>(new QCPGraph(qPlot->xAxis, qPlot->yAxis), [](QCPGraph*){});
+        _QtCurveFrom(*curve, yi.n,
+                     [](size_t i){ return i; },
+                     [&](size_t i){ return yData[yi(i)]; });
+        return {curve};
+    }
+
+    /**
+     * @brief Plot @c xData[xgs] against @c yData[ygs] as a line curve, reading in place.
+     * @throws FITSexception (BAD_DIMEN) if the selections differ in size or run out of range.
+     */
+    template<typename T, typename U>
+    static std::vector<std::shared_ptr<QCPGraph>> QtCurve(QCustomPlot* qPlot,
+                                                          const std::valarray<T>& xData, const std::gslice& xgs,
+                                                          const std::valarray<U>& yData, const std::gslice& ygs)
+    {
+        static_assert(is_allowed_storage_type_v<T> && is_allowed_storage_type_v<U>, "QtCurve: unsupported data type for x or y data");
+        const _GsliceMap xi(xgs, xData.size(), "QtCurve");
+        const _GsliceMap yi(ygs, yData.size(), "QtCurve");
+        if(xi.n != yi.n)
+            throw FITSexception(BAD_DIMEN,"QtFITSviewer","QtCurve","x and y gslice size mismatch. x="+std::to_string(xi.n)+" y="+std::to_string(yi.n));
+        auto curve = std::shared_ptr<QCPGraph>(new QCPGraph(qPlot->xAxis, qPlot->yAxis), [](QCPGraph*){});
+        _QtCurveFrom(*curve, yi.n,
+                     [&](size_t i){ return xData[xi(i)]; },
+                     [&](size_t i){ return yData[yi(i)]; });
         return {curve};
     }
 
@@ -1749,7 +2034,7 @@ public:
     template<typename T, typename U>
     static std::shared_ptr<QCPColorMap> QtDensityPlot(
         QCustomPlot* qPlot,
-        std::vector<T> xData, std::vector<U> yData,
+        const std::vector<T>& xData, const std::vector<U>& yData,
         size_t nBinsX = 100, size_t nBinsY = 100,
         uint8_t logFlag = 0)
     {
@@ -1759,15 +2044,11 @@ public:
             throw FITSexception(BAD_DIMEN,"QtFITSviewer","QtDensityPlot",
                 "x and y size mismatch. xData.size()="+std::to_string(xData.size())+
                 " yData.size()="+std::to_string(yData.size()));
-        std::vector<double> xs, ys, zs;
-        xs.reserve(xData.size());
-        ys.reserve(yData.size());
-        for(size_t i = 0; i < xData.size(); ++i)
-        {
-            xs.push_back(static_cast<double>(xData[i]));
-            ys.push_back(static_cast<double>(yData[i]));
-        }
-        return _QtDensityCore(qPlot, std::move(xs), std::move(ys), zs, nBinsX, nBinsY, logFlag);
+        return _QtDensityCore(qPlot, xData.size(),
+                              [&](size_t i){ return xData[i]; },
+                              [&](size_t i){ return yData[i]; },
+                              [](size_t){ return 1.0; },
+                              nBinsX, nBinsY, logFlag);
     }
 
     /**
@@ -1788,7 +2069,7 @@ public:
     template<typename T, typename U, typename W>
     static std::shared_ptr<QCPColorMap> QtDensityPlot(
         QCustomPlot* qPlot,
-        std::vector<T> xData, std::vector<U> yData, std::vector<W> zData,
+        const std::vector<T>& xData, const std::vector<U>& yData, const std::vector<W>& zData,
         size_t nBinsX = 100, size_t nBinsY = 100,
         uint8_t logFlag = 0)
     {
@@ -1798,17 +2079,56 @@ public:
         if(xData.size() != yData.size() || xData.size() != zData.size())
             throw FITSexception(BAD_DIMEN,"QtFITSviewer","QtDensityPlot",
                 "x, y, and z sizes must all match.");
-        std::vector<double> xs, ys, zs;
-        xs.reserve(xData.size());
-        ys.reserve(yData.size());
-        zs.reserve(zData.size());
-        for(size_t i = 0; i < xData.size(); ++i)
-        {
-            xs.push_back(static_cast<double>(xData[i]));
-            ys.push_back(static_cast<double>(yData[i]));
-            zs.push_back(static_cast<double>(zData[i]));
-        }
-        return _QtDensityCore(qPlot, std::move(xs), std::move(ys), std::move(zs), nBinsX, nBinsY, logFlag);
+        return _QtDensityCore(qPlot, xData.size(),
+                              [&](size_t i){ return xData[i]; },
+                              [&](size_t i){ return yData[i]; },
+                              [&](size_t i){ return zData[i]; },
+                              nBinsX, nBinsY, logFlag);
+    }
+
+    /**
+     * @brief Plot a 2-D density map of @c xData[xgs] against @c yData[ygs].
+     * @details The selected elements are read in place by the binning kernel: neither
+     *          the data nor an index list is copied, memory is the bins only.
+     *          A zero stride repeats values, e.g. for one x per layer of a cube
+     *          width × height × nZ (nPix = width*height):
+     * @code
+     *   std::valarray<double> z(nZ); for(size_t i = 0; i < nZ; ++i) z[i] = i;
+     *   QtDensityPlot(plt, z,    std::gslice(0, {nZ, nPix}, {1, 0}),
+     *                      cube, std::gslice(0, {nZ, nPix}, {nPix, 1}), nZ, 200);
+     * @endcode
+     * @param qPlot  Target plot widget.
+     * @param xData  Array the x values are read from.
+     * @param xgs    Selection of the x values.
+     * @param yData  Array the y values are read from.
+     * @param ygs    Selection of the y values (same number of elements as @p xgs).
+     * @param nBinsX Number of bins along the x axis (default 100).
+     * @param nBinsY Number of bins along the y axis (default 100).
+     * @param logFlag Bitmask: @c 0x1 = log₁₀(x), @c 0x2 = log₁₀(y),
+     *               @c 0x4 = log₁₀ applied to bin counts.
+     * @return Non-owning @c shared_ptr to the new @c QCPColorMap (owned by Qt).
+     * @throws FITSexception (BAD_DIMEN) if the selections differ in size or run out of range.
+     */
+    template<typename T, typename U>
+    static std::shared_ptr<QCPColorMap> QtDensityPlot(
+        QCustomPlot* qPlot,
+        const std::valarray<T>& xData, const std::gslice& xgs,
+        const std::valarray<U>& yData, const std::gslice& ygs,
+        size_t nBinsX = 100, size_t nBinsY = 100,
+        uint8_t logFlag = 0)
+    {
+        static_assert(is_allowed_storage_type_v<T>, "QtDensityPlot: unsupported type for xData");
+        static_assert(is_allowed_storage_type_v<U>, "QtDensityPlot: unsupported type for yData");
+        const _GsliceMap xi(xgs, xData.size(), "QtDensityPlot");
+        const _GsliceMap yi(ygs, yData.size(), "QtDensityPlot");
+        if(xi.n != yi.n)
+            throw FITSexception(BAD_DIMEN,"QtFITSviewer","QtDensityPlot",
+                "x and y gslice size mismatch. x="+std::to_string(xi.n)+" y="+std::to_string(yi.n));
+        return _QtDensityCore(qPlot, yi.n,
+                              [&](size_t i){ return xData[xi(i)]; },
+                              [&](size_t i){ return yData[yi(i)]; },
+                              [](size_t){ return 1.0; },
+                              nBinsX, nBinsY, logFlag);
     }
 
     /**

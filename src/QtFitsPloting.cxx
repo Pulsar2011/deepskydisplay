@@ -1954,7 +1954,7 @@ static std::vector<double> _handleToDoubles(ColumnHandle handle)
 
 std::shared_ptr<QCPColorMap> QtFITSviewer::_QtDensityCore(
     QCustomPlot* qPlot,
-    std::vector<double> xs, std::vector<double> ys, std::vector<double> zs,
+    const std::vector<double>& xs, const std::vector<double>& ys, const std::vector<double>& zs,
     size_t nBinsX, size_t nBinsY, uint8_t logFlag)
 {
     if(xs.size() != ys.size())
@@ -1963,55 +1963,23 @@ std::shared_ptr<QCPColorMap> QtFITSviewer::_QtDensityCore(
     if(!zs.empty() && zs.size() != xs.size())
         throw FITSexception(BAD_DIMEN,"QtFITSviewer","_QtDensityCore",
             "zs.size() must equal xs.size() when weights are provided.");
-    if(xs.empty())
-        throw FITSexception(BAD_ELEM_NUM,"QtFITSviewer","_QtDensityCore","No data points provided.");
 
+    return _QtDensityCore(qPlot, xs.size(),
+                          [&](size_t i){ return xs[i]; },
+                          [&](size_t i){ return ys[i]; },
+                          [&](size_t i){ return zs.empty() ? 1.0 : zs[i]; },
+                          nBinsX, nBinsY, logFlag);
+}
+
+std::shared_ptr<QCPColorMap> QtFITSviewer::_QtDensityMap(
+    QCustomPlot* qPlot, const std::vector<double>& bins,
+    size_t nBinsX, size_t nBinsY,
+    double xMin, double xMax, double yMin, double yMax,
+    uint8_t logFlag)
+{
     const bool xLog = (logFlag & 0x1) != 0;
     const bool yLog = (logFlag & 0x2) != 0;
     const bool zLog = (logFlag & 0x4) != 0;
-
-    // --- transform and filter invalid points for log axes ---
-    std::vector<double> xt, yt, zt;
-    xt.reserve(xs.size());
-    yt.reserve(xs.size());
-    zt.reserve(xs.size());
-    size_t skipped = 0;
-
-    for(size_t i = 0; i < xs.size(); ++i)
-    {
-        double xv = xs[i], yv = ys[i];
-        if(xLog) { if(xv <= 0.0) { ++skipped; continue; } xv = std::log10(xv); }
-        if(yLog) { if(yv <= 0.0) { ++skipped; continue; } yv = std::log10(yv); }
-        xt.push_back(xv);
-        yt.push_back(yv);
-        zt.push_back(zs.empty() ? 1.0 : zs[i]);
-    }
-
-    if(skipped > 0)
-        std::cerr << "[FITSwarning] QtFITSviewer::QtDensityPlot: "
-                  << skipped << " point(s) skipped (non-positive value on log axis)." << std::endl;
-    if(xt.empty())
-        throw FITSexception(BAD_ELEM_NUM,"QtFITSviewer","_QtDensityCore",
-            "All data points were filtered out (non-positive values on log axis).");
-
-    // --- compute axis ranges ---
-    const double xMin = *std::min_element(xt.begin(), xt.end());
-    const double xMax = *std::max_element(xt.begin(), xt.end());
-    const double yMin = *std::min_element(yt.begin(), yt.end());
-    const double yMax = *std::max_element(yt.begin(), yt.end());
-    const double xRange = (xMax > xMin) ? (xMax - xMin) : 1.0;
-    const double yRange = (yMax > yMin) ? (yMax - yMin) : 1.0;
-
-    // --- accumulate into 2-D bin array ---
-    std::vector<std::vector<double>> bins(nBinsX, std::vector<double>(nBinsY, 0.0));
-    for(size_t i = 0; i < xt.size(); ++i)
-    {
-        int xi = static_cast<int>(((xt[i] - xMin) / xRange) * static_cast<double>(nBinsX-1)+0.5);
-        int yi = static_cast<int>(((yt[i] - yMin) / yRange) * static_cast<double>(nBinsY-1)+0.5);
-        xi = std::max(0, std::min(xi, static_cast<int>(nBinsX) - 1));
-        yi = std::max(0, std::min(yi, static_cast<int>(nBinsY) - 1));
-        bins[static_cast<size_t>(xi)][static_cast<size_t>(yi)] += zt[i];
-    }
 
     // --- create QCPColorMap (QCustomPlot owns it; use no-op deleter) ---
     auto colorMap = std::shared_ptr<QCPColorMap>(
@@ -2023,7 +1991,7 @@ std::shared_ptr<QCPColorMap> QtFITSviewer::_QtDensityCore(
     for(size_t ix = 0; ix < nBinsX; ++ix)
         for(size_t iy = 0; iy < nBinsY; ++iy)
         {
-            double val = bins[ix][iy];
+            double val = bins[ix * nBinsY + iy];
             if(zLog) val = (val > 0.0) ? std::log10(val) : 0.0;
             colorMap->data()->setCell(static_cast<int>(ix), static_cast<int>(iy), val);
         }
